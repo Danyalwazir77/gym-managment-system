@@ -1,0 +1,207 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function role() { return hasProfile() ? profile().role : 'none'; }
+    function isAdmin() { return role() == 'admin'; }
+    function isReception() { return role() == 'receptionist'; }
+    function isStaff() { return isAdmin() || isReception(); }
+    function isTrainer() { return role() == 'trainer'; }
+    function myMemberId() { return role() == 'member' ? profile().get('memberId', '') : ''; }
+
+    function plan(id) { return get(/databases/$(database)/documents/plans/$(id)).data; }
+    function paymentAfter(id) { return getAfter(/databases/$(database)/documents/payments/$(id)).data; }
+    function memberAfter(id) { return getAfter(/databases/$(database)/documents/members/$(id)).data; }
+    function nearNow(t) {
+      return t >= request.time - duration.value(10, 'm') && t <= request.time + duration.value(10, 'm');
+    }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // ---------- users: only an admin can create or change roles ----------
+    function validUser(u) {
+      return u.keys().hasOnly(['email', 'name', 'role', 'memberId', 'maxMembers'])
+        && u.keys().hasAll(['email', 'name', 'role'])
+        && u.role in ['admin', 'receptionist', 'trainer', 'member']
+        && u.name is string && u.name.size() >= 2 && u.name.size() <= 80
+        && u.email is string && u.email.size() <= 120
+        && (u.role != 'member' || 'memberId' in u)
+        && (!('memberId' in u) || (u.memberId is string && u.memberId.matches('^M-[0-9]{5,}$')))
+        && (!('maxMembers' in u) || (u.maxMembers is int && u.maxMembers >= 1 && u.maxMembers <= 100));
+    }
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin() || (isStaff() && resource.data.role == 'trainer');
+      allow create, update: if isAdmin() && validUser(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- plans: everyone with a profile reads, admin writes ----------
+    function validPlan(p) {
+      return p.keys().hasOnly(['name', 'durationDays', 'price', 'admissionFee', 'active'])
+        && p.keys().hasAll(['name', 'durationDays', 'price', 'admissionFee', 'active'])
+        && p.name is string && p.name.size() >= 2 && p.name.size() <= 40
+        && p.durationDays is int && p.durationDays >= 1 && p.durationDays <= 730
+        && p.price is number && p.price >= 0 && p.price <= 1000000
+        && p.admissionFee is number && p.admissionFee >= 0 && p.admissionFee <= 1000000
+        && p.active is bool;
+    }
+    match /plans/{planId} {
+      allow read: if hasProfile();
+      allow create, update: if isAdmin() && validPlan(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- counters: member and receipt numbers, +1 at a time ----------
+    match /counters/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff() && id in ['members', 'receipts']
+        && request.resource.data.keys().hasOnly(['next']) && request.resource.data.next == 2;
+      allow update: if isStaff()
+        && request.resource.data.keys().hasOnly(['next'])
+        && request.resource.data.next == resource.data.next + 1;
+    }
+
+    // ---------- members ----------
+    function memberFields() {
+      return ['memberId', 'name', 'phone', 'cnic', 'email', 'address', 'health', 'planId', 'planName',
+              'startDate', 'expiryDate', 'trainerId', 'lastReceiptNo', 'createdBy', 'createdAt'];
+    }
+    // A new member is valid only together with a paid registration receipt in the same write.
+    function validNewMember(id, m) {
+      return m.keys().hasOnly(memberFields()) && m.keys().hasAll(memberFields())
+        && m.memberId == id && id.matches('^M-[0-9]{5,}$')
+        && m.name is string && m.name.size() >= 2 && m.name.size() <= 80
+        && m.phone is string && m.phone.matches('^03[0-9]{9}$')
+        && m.cnic is string && m.cnic.matches('^[0-9]{5}-[0-9]{7}-[0-9]$')
+        && m.email is string && m.email.size() <= 120
+        && m.address is string && m.address.size() >= 5 && m.address.size() <= 200
+        && m.health is string && m.health.size() <= 300
+        && plan(m.planId).active == true && m.planName == plan(m.planId).name
+        && nearNow(m.startDate)
+        && m.expiryDate == m.startDate + duration.value(plan(m.planId).durationDays, 'd')
+        && m.trainerId is string
+        && (m.trainerId == '' || get(/databases/$(database)/documents/users/$(m.trainerId)).data.role == 'trainer')
+        && m.createdBy == request.auth.uid && m.createdAt == request.time
+        && paymentAfter(m.lastReceiptNo).memberId == id
+        && paymentAfter(m.lastReceiptNo).type == 'registration'
+        && paymentAfter(m.lastReceiptNo).planId == m.planId;
+    }
+    // Renewal: only near/after expiry (one active plan at a time), dates computed from the plan.
+    function validRenewal(o, n) {
+      return onlyChanges(['planId', 'planName', 'startDate', 'expiryDate', 'lastReceiptNo'])
+        && plan(n.planId).active == true && n.planName == plan(n.planId).name
+        && o.expiryDate <= request.time + duration.value(7, 'd')
+        && (o.expiryDate > request.time ? n.startDate == o.expiryDate : nearNow(n.startDate))
+        && n.expiryDate == n.startDate + duration.value(plan(n.planId).durationDays, 'd')
+        && n.lastReceiptNo != o.lastReceiptNo
+        && paymentAfter(n.lastReceiptNo).memberId == o.memberId
+        && paymentAfter(n.lastReceiptNo).type == 'renewal'
+        && paymentAfter(n.lastReceiptNo).planId == n.planId;
+    }
+    function validContact(n) {
+      return n.phone is string && n.phone.matches('^03[0-9]{9}$')
+        && n.email is string && n.email.size() <= 120
+        && n.address is string && n.address.size() >= 5 && n.address.size() <= 200;
+    }
+    match /members/{memberId} {
+      allow read: if isStaff()
+        || (isTrainer() && resource.data.trainerId == request.auth.uid)
+        || resource.data.memberId == myMemberId();
+      allow create: if isStaff() && validNewMember(memberId, request.resource.data);
+      allow update: if (isStaff() && validRenewal(resource.data, request.resource.data))
+        || (resource.data.memberId == myMemberId() && onlyChanges(['phone', 'email', 'address'])
+            && validContact(request.resource.data));
+      allow delete: if isAdmin();
+    }
+
+    // ---------- payments: create only, never edited or deleted ----------
+    function paymentFields() {
+      return ['receiptNo', 'memberId', 'memberName', 'planId', 'planName', 'type', 'planPrice',
+              'admissionFee', 'discount', 'total', 'method', 'createdBy', 'createdAt'];
+    }
+    function validPayment(id, p) {
+      return p.keys().hasOnly(paymentFields()) && p.keys().hasAll(paymentFields())
+        && p.receiptNo == id && id.matches('^R-[0-9]{6,}$')
+        && p.memberId is string && p.memberId.matches('^M-[0-9]{5,}$')
+        && p.memberName is string && p.memberName.size() <= 80
+        && p.type in ['registration', 'renewal']
+        && p.method in ['cash', 'card', 'bank_transfer']
+        && p.planName == plan(p.planId).name
+        && p.planPrice == plan(p.planId).price
+        && p.admissionFee == (p.type == 'registration' ? plan(p.planId).admissionFee : 0)
+        && p.discount is number && p.discount >= 0 && p.discount <= p.planPrice
+        && (p.discount == 0 || isAdmin())
+        && p.total == p.planPrice + p.admissionFee - p.discount
+        && p.createdBy == request.auth.uid && p.createdAt == request.time
+        && memberAfter(p.memberId).lastReceiptNo == id
+        && memberAfter(p.memberId).planId == p.planId;
+    }
+    match /payments/{receiptNo} {
+      allow read: if isAdmin()
+        || (isReception() && resource.data.createdBy == request.auth.uid)
+        || resource.data.memberId == myMemberId();
+      allow create: if isStaff() && validPayment(receiptNo, request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ---------- attendance: one check-in per member per day, blocked when expired ----------
+    function validAttendance(id, a) {
+      return a.keys().hasOnly(['memberId', 'memberName', 'date', 'checkedInAt', 'markedBy'])
+        && a.keys().hasAll(['memberId', 'memberName', 'date', 'checkedInAt', 'markedBy'])
+        && a.memberId is string && a.memberId.matches('^M-[0-9]{5,}$')
+        && a.date is string && a.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && id == a.memberId + '_' + a.date
+        && a.memberName is string && a.memberName.size() <= 80
+        && a.checkedInAt == request.time && a.markedBy == request.auth.uid
+        && get(/databases/$(database)/documents/members/$(a.memberId)).data.expiryDate > request.time;
+    }
+    match /attendance/{attId} {
+      allow read: if isStaff() || resource.data.memberId == myMemberId();
+      allow create: if isStaff() && validAttendance(attId, request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ---------- refunds and audit log: admin only, append only ----------
+    match /refunds/{receiptNo} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['receiptNo', 'memberId', 'amount', 'reason', 'createdBy', 'createdAt'])
+        && request.resource.data.keys().hasAll(['receiptNo', 'memberId', 'amount', 'reason', 'createdBy', 'createdAt'])
+        && request.resource.data.receiptNo == receiptNo
+        && exists(/databases/$(database)/documents/payments/$(receiptNo))
+        && request.resource.data.amount == get(/databases/$(database)/documents/payments/$(receiptNo)).data.total
+        && request.resource.data.memberId == get(/databases/$(database)/documents/payments/$(receiptNo)).data.memberId
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() >= 3 && request.resource.data.reason.size() <= 200
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['action', 'receiptNo', 'memberId', 'by', 'reason', 'at'])
+        && request.resource.data.keys().hasAll(['action', 'receiptNo', 'memberId', 'by', 'reason', 'at'])
+        && request.resource.data.action in ['refund', 'correction']
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.at == request.time
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 200;
+      allow update, delete: if false;
+    }
+
+    // ---------- everything else is denied ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

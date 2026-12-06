@@ -1,0 +1,19 @@
+node_modules/
+dist/
+
+# Local environment values (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Credentials: never commit these
+service-account*.json
+*-firebase-adminsdk-*.json
+serviceAccountKey.json
+
+# Tool output
+.firebase/
+firebase-debug.log
+firestore-debug.log
+.vercel/
+.DS_Store
